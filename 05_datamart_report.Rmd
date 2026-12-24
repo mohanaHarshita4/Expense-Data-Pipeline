@@ -1,0 +1,322 @@
+---
+title: "Erasmus Construction AG: Expense Datamart Report"
+subtitle: "CS5200 Practicum II"
+author: "Mohana Harshita Rangubhotla"
+date: "Fall 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setupOptions, author = "Mohana Harshita Rangubhotla"}
+rm(list = ls())
+knitr::opts_chunk$set(echo = T, warning = F, message = F)
+```
+
+## Overview
+
+This report checks and uses the MySQL datamart built by the pipeline. The pipeline has five separate programs that run in order:
+
+1. 01_generate_data.R creates synthetic master data and one bank statement CSV per employee card per month in the intake folder.
+2. 02_intake_sqlite.R loads new CSVs into a SQLite database with lookup tables for bank, currency, category, subcategory and merchant. The schema is 3NF with one documented exception: txn keeps card_id (which also follows from file_id) so the card and date index works without a join.
+3. 03_expense_reports_mongo.R plays the role of the web app. It groups each employee's transactions into monthly expense reports, allocates billable lines to projects (sometimes split over two clients) and stores the reports in MongoDB Atlas.
+4. 04_load_datamart_mysql.R merges dimensions from SQLite and allocated lines from MongoDB into a star schema on Aiven MySQL and rebuilds the summary fact tables.
+5. This notebook, which queries the fact tables.
+
+AI Assistance: Claude Opus 5.5 (Anthropic) drafted the report queries for totals and averages by category, client, project and period, the yearly client view and the budget burn table.
+
+### Synthetic data design
+
+There is no real data for this case, so program 1 generates it with a fixed seed so every run is the same.
+
+* 8 clients (offshore oil operators) each billing in their home currency (USD, EUR, BRL, NOK, GBP, NGN), with 2 to 4 projects each and a budget between 150k and 900k USD per project. Usiminas has project CC100 and Alecor has project CC654, matching the example in the assignment.
+* 60 employees, roughly one in eight is a principal who approves reports. Each employee works on 1 to 3 projects and holds 1 to 3 cards from American Express, Citi Platinum, Chase Sapphire or Barclays.
+* 18 months of statements (June 2025 to November 2026). Monthly charge volume per employee is drawn uniformly between 15 and 45 and split across their cards with a Poisson count, about 10 percent of card months are empty.
+* Amounts follow a lognormal distribution per subcategory (for example a median of 14 USD for airport food and 650 USD for airfare) so most charges are small with a long tail. Charges are in the trip currency except a share that stays in USD, like flights booked from home.
+* Daily exchange rates are a random walk around a realistic starting rate.
+* Each bank formats its export differently: Amex and Chase write dates month first, Barclays day first, Citi uses ISO dates, and Amex labels currencies as US$ and Euro. The intake program normalizes all of this.
+* 1.5 percent of charges are refunded a few days later and 0.4 percent are posted twice, so the intake has real data quality problems to catch.
+
+### Concurrency
+
+Several users can load data at the same time and others can read while a load runs. Each stage handles this differently.
+
+* SQLite intake: WAL mode lets readers query during a load. Each file is loaded in one BEGIN IMMEDIATE transaction and the UNIQUE file name in the intake_file table works as a claim, so two sessions can never load the same file twice. A file is moved out of the intake folder only after its transaction commits.
+* MongoDB: program 3 rebuilds all reports from SQLite on each run, so report lines always point at the current transaction ids. The spec asks for concurrent loading of SQLite and MySQL; MongoDB stands in for the web app and is only written by program 3.
+* MySQL datamart: GET_LOCK makes a second loader wait instead of running alongside the first. The whole load runs in one transaction, so a dashboard querying during a load sees the last committed datamart and never a half built one. Each load replaces the expense lines with the current approved and submitted reports inside that same transaction, so running the load twice gives the same datamart and never duplicates rows.
+
+## Connect to the datamart
+
+```{r installPackages, author = "Mohana Harshita Rangubhotla"}
+pkgs <- c("DBI", "RMySQL")
+for (p in pkgs) {
+  if (!requireNamespace(p, quietly = TRUE)) install.packages(p, repos = "https://cloud.r-project.org")
+}
+library(DBI)
+library(RMySQL)
+```
+
+```{r connectMySQL, author = "Mohana Harshita Rangubhotla"}
+dbcon <- dbConnect(RMySQL::MySQL(),
+                   host = Sys.getenv("MYSQL_HOST"),
+                   port = as.integer(Sys.getenv("MYSQL_PORT")),
+                   user = "avnadmin", password = Sys.getenv("MYSQL_PASSWORD"),
+                   dbname = "defaultdb")
+```
+
+## Datamart design
+
+The datamart combines the Kimball approach with a One Big Table.
+
+* Dimensions: dim_date, dim_month, dim_employee, dim_client, dim_project and dim_category (subcategory with its parent category, which is how subcategories roll up).
+* fact_expense_line is the detail fact. One row is one transaction charged to one project, so a line split 70/30 becomes two rows. Amounts are kept in the original currency and in USD at the rate of the charge date.
+* fact_category_period follows the One Big Table approach: client and project names are stored in each row, and totals and averages are stored per category, client and project for every month, quarter and year, so the dashboard reads rows without joins or grouping. Each average is computed from the raw lines at its own grain.
+* fact_project_month tracks spend per project per month with a running total against the budget.
+
+The design combines the Kimball approach (fact_expense_line with its dimensions) and the One Big Table (fact_category_period). Both large facts are partitioned by year; MySQL needs the partition column in every unique key and does not allow foreign keys on partitioned tables, so date_key and yr are in the primary keys and the load keeps the keys valid. Left out on purpose: draft reports until they are submitted, rows the intake could not parse, charges flagged as double postings, and non billable lines, which have no project to charge. Report amounts are claims, so expenses are positive and refunds negative, the opposite of the bank sign.
+
+```{r tableSizes, author = "Mohana Harshita Rangubhotla"}
+tbls <- c("dim_date", "dim_month", "dim_employee", "dim_client", "dim_project",
+          "dim_category", "fact_expense_line", "fact_category_period", "fact_project_month")
+sizes <- data.frame(table_name = tbls,
+                    row_count = sapply(tbls, function(t)
+                      dbGetQuery(dbcon, paste("SELECT COUNT(*) AS n FROM", t))$n),
+                    row.names = NULL)
+sizes
+```
+
+Exact rows in each partition of the detail fact:
+
+```{sql partitionCounts, connection = dbcon, author = "Mohana Harshita Rangubhotla"}
+SELECT 'p2025' AS partition_name, COUNT(*) AS row_count FROM fact_expense_line PARTITION (p2025)
+UNION ALL
+SELECT 'p2026', COUNT(*) FROM fact_expense_line PARTITION (p2026)
+UNION ALL
+SELECT 'pmax', COUNT(*) FROM fact_expense_line PARTITION (pmax)
+```
+
+## Correctness checks
+
+The quarter rows of the One Big Table should equal the sum of their month rows, and the year rows should equal the sum of the quarters. Both should match the detail fact.
+
+```{r rollupCheck, author = "Mohana Harshita Rangubhotla"}
+grain_total <- function(type, label) {
+  g <- dbGetQuery(dbcon, sprintf("SELECT yr, ROUND(SUM(total_usd), 2) AS total
+                                  FROM fact_category_period WHERE period_type = '%s'
+                                  GROUP BY yr", type))
+  names(g)[2] <- label
+  g
+}
+detail <- dbGetQuery(dbcon, "SELECT m.yr, ROUND(SUM(f.amount_usd), 2) AS detail_fact
+                             FROM fact_expense_line f
+                             JOIN dim_month m ON m.month_key = f.month_key
+                             GROUP BY m.yr")
+chk <- merge(detail, grain_total("month", "from_months"), by = "yr")
+chk <- merge(chk, grain_total("quarter", "from_quarters"), by = "yr")
+chk <- merge(chk, grain_total("year", "year_rows"), by = "yr")
+chk
+```
+
+Averages are the part most likely to go wrong when rolling up. Here the stored quarterly average for one client, project and category is recomputed from the raw lines.
+
+```{r averageCheck, author = "Mohana Harshita Rangubhotla"}
+pick <- dbGetQuery(dbcon, "SELECT yr, qtr, project_id, category, avg_usd
+                           FROM fact_category_period
+                           WHERE period_type = 'quarter'
+                           ORDER BY total_usd DESC LIMIT 1")
+recomputed <- dbGetQuery(dbcon, sprintf("
+  SELECT ROUND(AVG(f.amount_usd), 2) AS avg_from_lines
+  FROM fact_expense_line f
+  JOIN dim_month m ON m.month_key = f.month_key
+  JOIN dim_category k ON k.subcategory_id = f.subcategory_id
+  WHERE m.yr = %d AND m.qtr = %d AND f.project_id = '%s'
+    AND k.category = '%s' AND f.is_refund = 0",
+  pick$yr, pick$qtr, pick$project_id, pick$category))
+cbind(pick, recomputed)
+```
+
+## Expense facts by category, client and project
+
+### Quarterly totals and averages
+
+The main slice the spec asks for: total and average per category per client per project per quarter. This reads the One Big Table directly with no grouping.
+
+```{sql quarterlyByCategory, connection = dbcon, author = "Mohana Harshita Rangubhotla"}
+SELECT yr, qtr, client_name, project_id, category,
+       n_lines, total_usd, avg_usd
+FROM fact_category_period
+WHERE period_type = 'quarter' AND yr = 2026 AND qtr = 2
+ORDER BY client_name, project_id, total_usd DESC
+LIMIT 10
+```
+
+### Yearly totals per client
+
+```{sql yearlyByClient, connection = dbcon, author = "Mohana Harshita Rangubhotla"}
+SELECT yr, client_name,
+       SUM(total_usd) AS total_usd,
+       SUM(n_lines) AS n_lines,
+       ROUND(SUM(total_usd) / SUM(n_lines), 2) AS net_avg_per_line_usd
+FROM fact_category_period
+WHERE period_type = 'year'
+GROUP BY yr, client_name
+ORDER BY yr, total_usd DESC
+LIMIT 10
+```
+
+The 2025 numbers cover June to December only, so they are lower than 2026.
+
+avg_usd is the average expense line without refunds; net_avg_per_line_usd above is total_usd / n_lines, so it includes refunds. Combined rows always use SUM(total) / SUM(count), never an average of averages.
+
+### Monthly totals for one client and project
+
+The month grain of the same table, for the project with the most spend.
+
+```{sql monthlyOneProject, connection = dbcon, author = "MOhana Harshita Rangubhotla"}
+SELECT yr, mon, client_name, project_id, category, n_lines, total_usd, avg_usd
+FROM fact_category_period
+WHERE period_type = 'month'
+  AND project_id = (SELECT project_id FROM fact_category_period
+                    WHERE period_type = 'year'
+                    GROUP BY project_id ORDER BY SUM(total_usd) DESC LIMIT 1)
+  AND yr = 2026 AND mon IN (4, 5)
+ORDER BY yr, mon, total_usd DESC
+```
+
+### Monthly spend by category
+
+```{r monthlyTrend, author = "Mohana Harshita Rangubhotla", fig.width = 9, fig.height = 4.5}
+mt <- dbGetQuery(dbcon, "SELECT yr * 100 + mon AS ym, category, SUM(total_usd) AS total
+                         FROM fact_category_period
+                         WHERE period_type = 'month'
+                         GROUP BY yr, mon, category ORDER BY ym")
+tab <- xtabs(total ~ category + ym, data = mt)
+barplot(tab / 1000, col = hcl.colors(nrow(tab), "Dark 3"), las = 2, cex.names = 0.7,
+        ylab = "USD (thousands)", main = "Billable spend per month by category",
+        legend.text = TRUE, args.legend = list(x = "topleft", bty = "n", cex = 0.8))
+```
+
+November 2026 is lower because many of its reports are still drafts and drafts are not loaded yet.
+
+### Category share for one client
+
+```{sql categoryShare, connection = dbcon, author = "Mohana Harshita Rangubhotla"}
+SELECT category,
+       SUM(total_usd) AS total_usd,
+       ROUND(100 * SUM(total_usd) /
+             (SELECT SUM(total_usd) FROM fact_category_period
+              WHERE period_type = 'year' AND client_name = 'Usiminas'), 1) AS pct_of_client
+FROM fact_category_period
+WHERE period_type = 'year' AND client_name = 'Usiminas'
+GROUP BY category
+ORDER BY total_usd DESC
+```
+
+## Weekday and weekend spend
+
+dim_date lets us slice by calendar attributes that dim_month does not have, for example spend on weekends while travelling.
+
+```{sql weekendSpend, connection = dbcon, author = "Mohana Harshita Rangubhotla"}
+SELECT CASE WHEN d.is_weekend = 1 THEN 'weekend' ELSE 'weekday' END AS day_type,
+       COUNT(*) AS n_lines,
+       ROUND(SUM(f.amount_usd), 2) AS total_usd,
+       ROUND(AVG(f.amount_usd), 2) AS avg_usd
+FROM fact_expense_line f
+JOIN dim_date d ON d.date_key = f.date_key
+GROUP BY day_type
+```
+
+## Split allocations
+
+Some lines were charged to two projects, like the 50/50 example in the assignment. This shows how often that happened and whether the split went across two different clients.
+
+```{sql splitLines, connection = dbcon, author = "Mohana Harshita Rangubhotla"}
+SELECT n_projects, n_clients, COUNT(*) AS n_txns, ROUND(SUM(usd), 2) AS usd
+FROM (SELECT txn_id,
+             COUNT(*) AS n_projects,
+             COUNT(DISTINCT client_id) AS n_clients,
+             SUM(amount_usd) AS usd
+      FROM fact_expense_line
+      GROUP BY txn_id) t
+GROUP BY n_projects, n_clients
+ORDER BY n_projects, n_clients
+```
+
+## Project budget burn
+
+Running spend against each project budget at the latest loaded month, highest first.
+
+```{sql budgetBurn, connection = dbcon, author = "JMohana Harshita Rangubhotla"}
+SELECT b.project_id, c.client_name, b.month_key AS through_month,
+       b.cum_spent_usd, b.budget_usd, b.pct_budget_used
+FROM fact_project_month b
+JOIN dim_client c ON c.client_id = b.client_id
+WHERE b.month_key = (SELECT MAX(month_key) FROM fact_project_month x
+                     WHERE x.project_id = b.project_id)
+ORDER BY b.pct_budget_used DESC
+LIMIT 8
+```
+
+## Performance
+
+### Partition pruning
+
+A query limited to 2026 should only read the p2026 partition. The partitions column of EXPLAIN shows which ones MySQL touches.
+
+```{r explainPruning, author = "Mohana Harshita Rangubhotla"}
+
+plan <- dbGetQuery(dbcon, "EXPLAIN SELECT client_id, SUM(amount_usd)
+                           FROM fact_expense_line
+                           WHERE date_key BETWEEN 20260101 AND 20261231
+                           GROUP BY client_id")
+
+knitr::kable(plan[, c("id", "select_type", "table", "partitions", "type", "rows")],
+             caption = "EXPLAIN part 1: which table and partitions are read")
+knitr::kable(plan[, c("possible_keys", "key", "key_len", "ref", "filtered", "Extra")],
+             caption = "EXPLAIN part 2: which index is used")
+```
+
+### One Big Table vs grouping the detail fact
+
+The same quarterly answer computed both ways. The time is the server side execution time reported by EXPLAIN ANALYZE, so network latency to Aiven is not counted. Next to it is the number of rows each query has to read.
+
+```{r obtTiming, author = "Mohana Harshita Rangubhotla"}
+q_obt <- "SELECT client_id, project_id, category, total_usd, avg_usd
+          FROM fact_category_period
+          WHERE period_type = 'quarter' AND yr = 2026 AND qtr = 2"
+q_detail <- "SELECT f.client_id, f.project_id, k.category,
+                    SUM(f.amount_usd), AVG(CASE WHEN f.is_refund = 0 THEN f.amount_usd END)
+             FROM fact_expense_line f
+             JOIN dim_month m ON m.month_key = f.month_key
+             JOIN dim_category k ON k.subcategory_id = f.subcategory_id
+             WHERE m.yr = 2026 AND m.qtr = 2
+             GROUP BY f.client_id, f.project_id, k.category"
+
+# rows each query has to read to produce the answer
+n_obt <- dbGetQuery(dbcon, "SELECT COUNT(*) AS n FROM fact_category_period
+                            WHERE period_type = 'quarter' AND yr = 2026 AND qtr = 2")$n
+n_detail <- dbGetQuery(dbcon, "SELECT COUNT(*) AS n FROM fact_expense_line f
+                               JOIN dim_month m ON m.month_key = f.month_key
+                               WHERE m.yr = 2026 AND m.qtr = 2")$n
+# server side time in ms from the top line of EXPLAIN ANALYZE,
+# which looks like "-> ... (actual time=0.05..0.41 rows=129 loops=1)"
+server_ms <- function(sql) {
+  plan <- dbGetQuery(dbcon, paste("EXPLAIN ANALYZE", sql))[[1]]
+  top <- strsplit(plan, "\n", fixed = TRUE)[[1]][1]
+  s <- regmatches(top, regexpr("actual time=[0-9.]+\\.\\.[0-9.]+", top))
+  if (length(s) == 0) return(NA)
+  as.numeric(sub(".*\\.\\.", "", s))
+}
+data.frame(query = c("one big table", "detail fact grouped"),
+           rows_read = c(n_obt, n_detail),
+           server_ms = c(server_ms(q_obt), server_ms(q_detail)))
+```
+
+The One Big Table answers from a few pre aggregated rows, while the detail query has to read and group thousands of lines. The gap grows as more statements are loaded.
+
+## Disconnect
+
+```{r disconnectDB, author = "Mohana Harshita Rangubhotla"}
+dbDisconnect(dbcon)
+```
